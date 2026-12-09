@@ -5,6 +5,11 @@ export const CLOCK_ID = "0x6";
 export const MODULE = "proof_of_run";
 export const REGISTRY_ID = process.env.NEXT_PUBLIC_REGISTRY_ID ?? "";
 
+// "1" when the published package has airlocks: start_daily_run then takes the registry, the clock and Random, daily runs
+// cross an airlock every 1,800 ticks, and results are ranked LIVE or HINDSIGHT. publish.mjs sets it. Leave it unset to keep
+// talking to a package that was published before airlocks.
+export const GATES = process.env.NEXT_PUBLIC_GATES === "1";
+
 // Sui retired JSON-RPC on public nodes, so the app talks gRPC-web. Default is the public testnet fullnode;
 // set NEXT_PUBLIC_SUI_GRPC_URL to a provider endpoint. Set NEXT_PUBLIC_SUI_GRPC_PROXY=1 to route through this
 // site's /api/sui-grpc route (for browsers/networks that cannot reach the fullnode directly).

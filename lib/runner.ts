@@ -1,6 +1,6 @@
 // Framework-free game runner: owns the canvas, the fixed-step sim loop, rendering and the input API.
 // The React console (components/Console.tsx) only calls start / jump / fire / pause / resume / destroy.
-import { Sim, TPS, STAGE_TICKS, HP_MAX, stageOf, levelOf, tpsFor, LANE_H } from "./engine.ts";
+import { Sim, TPS, STAGE_TICKS, SEG_TICKS, HP_MAX, stageOf, levelOf, tpsFor, LANE_H } from "./engine.ts";
 import { audio } from "./audio.ts";
 import { Sprites } from "./sprites.ts";
 import {
@@ -10,9 +10,22 @@ import {
   Spark, Shot,
 } from "./art.ts";
 
-export type Ghost = { jumps: number[]; shots: number[] };
-export type Done = { jumps: number[]; shots: number[]; score: number; kills: number; meat: number; hp: number; escaped: boolean; stage: number; ticks: number };
-export type RunnerOpts = { seed: bigint; ghost?: Ghost | null; tutorial?: boolean; onDone: (d: Done) => void };
+/** `gates` (entropy of the airlocks the ghost crossed) is present when the ghost comes from a day world. */
+export type Ghost = { jumps: number[]; shots: number[]; gates?: number[] };
+/** `gates` is the entropy of every airlock this run was given, airlock 1 first (empty for runs without airlocks). */
+export type Done = { jumps: number[]; shots: number[]; gates: number[]; score: number; kills: number; meat: number; hp: number; escaped: boolean; stage: number; ticks: number };
+export type RunnerOpts = {
+  seed: bigint;
+  ghost?: Ghost | null;
+  tutorial?: boolean;
+  /** a day world: the run parks at every airlock (tick 1800, 3600, ...) until it is given that airlock's entropy */
+  gated?: boolean;
+  /** entropy this run already knows for airlock k (a practice world), or undefined: park and ask onAirlock */
+  autoGate?: (k: number) => number | undefined;
+  /** the run is parked at airlock k: cycle it, then call feedGate(k, entropy) */
+  onAirlock?: (k: number) => void;
+  onDone: (d: Done) => void;
+};
 type Phase = "attract" | "count" | "play" | "end";
 
 const pad = (n: number, w = 6) => String(n).padStart(w, "0");
@@ -30,6 +43,14 @@ export class Runner {
   private onDone: (d: Done) => void;
   private sprites = new Sprites();
   private ro: ResizeObserver | null = null;
+
+  private autoGate: ((k: number) => number | undefined) | null;
+  private onAirlock: ((k: number) => void) | null;
+  /** airlock the run is parked at (0 = running) */
+  private parked = 0;
+  private note = "";
+  private fed: number[] = [];
+  private ghostRuns = true;
 
   private gji = 0; private gsi = 0;
   private jumps: number[] = [];
@@ -50,9 +71,11 @@ export class Runner {
 
   constructor(private canvas: HTMLCanvasElement, opts: RunnerOpts) {
     this.ctx = canvas.getContext("2d")!;
-    this.sim = new Sim(opts.seed);
+    this.sim = new Sim(opts.seed, !!opts.gated);
     this.ghost = opts.ghost ?? null;
-    this.gsim = this.ghost ? new Sim(opts.seed) : null;
+    this.gsim = this.ghost ? new Sim(opts.seed, !!this.ghost.gates) : null;
+    this.autoGate = opts.autoGate ?? null;
+    this.onAirlock = opts.onAirlock ?? null;
     this.tutorial = !!opts.tutorial;
     this.onDone = opts.onDone;
     this.fit();
@@ -85,10 +108,27 @@ export class Runner {
     this.countT = 0;
     this.lastCount = 4;
   }
-  jump(): void { if (this.phase === "play" && !this.paused) this.jumpPending = true; }
+  jump(): void { if (this.phase === "play" && !this.paused && !this.parked) this.jumpPending = true; }
   fire(on: boolean): void {
     this.fireHeld = on;
-    if (on && this.phase === "play" && !this.paused) this.firePending = true;
+    if (on && this.phase === "play" && !this.paused && !this.parked) this.firePending = true;
+  }
+  /** the inputs so far, as absolute ticks: what a finished segment is committed with */
+  log(): { jumps: number[]; shots: number[] } { return { jumps: this.jumps.slice(), shots: this.shots.slice() }; }
+  /** the airlock the run is parked at, 0 when it is running */
+  get airlock(): number { return this.parked; }
+  /** progress text drawn under the airlock sign */
+  setAirlockNote(text: string): void { this.note = text; }
+  /** gives the parked run the entropy of the airlock it waits at, and lets it go */
+  feedGate(k: number, entropy: number): void {
+    if (this.parked !== k || this.fed.length !== k - 1) return;
+    this.sim.openGate(k, entropy);
+    this.fed.push(entropy);
+    this.parked = 0;
+    this.note = "";
+    this.acc = 0;
+    this.last = performance.now();
+    audio.stage();
   }
   pause(): void { if (this.phase === "play" || this.phase === "count") this.paused = true; }
   resume(): void { if (this.paused) { this.paused = false; this.last = performance.now(); } }
@@ -101,7 +141,7 @@ export class Runner {
   private frame = (now: number): void => {
     const dt = this.paused ? 0 : Math.min(0.05, (now - this.last) / 1000);
     const stepMs = 1000 / tpsFor(this.sim.tick);
-    if (!this.paused && this.phase === "play") this.acc = Math.min(this.acc + (now - this.last), stepMs * 3);
+    if (!this.paused && this.phase === "play" && !this.parked) this.acc = Math.min(this.acc + (now - this.last), stepMs * 3);
     this.last = now;
     this.clock += dt;
 
@@ -118,8 +158,31 @@ export class Runner {
     this.raf = requestAnimationFrame(this.frame);
   };
 
+  /** at a sealed airlock: take the entropy if this run already knows it, otherwise park and ask for it. True when parked. */
+  private atAirlock(): boolean {
+    const sim = this.sim;
+    while (sim.needsGate()) {
+      const k = sim.tick / SEG_TICKS;
+      const e = this.autoGate?.(k);
+      if (e === undefined) {
+        this.parked = k;
+        this.note = "";
+        this.acc = 0;
+        this.jumpPending = false;
+        this.firePending = false;
+        audio.blip(false);
+        this.onAirlock?.(k);
+        return true;
+      }
+      sim.openGate(k, e);
+      this.fed.push(e);
+    }
+    return false;
+  }
+
   private simulate(now: number, stepMs: number): void {
     const sim = this.sim;
+    if (this.parked) return;
     let stepMs2 = 1000 / tpsFor(sim.tick);
     while (this.acc >= stepMs2 && !sim.over) {
       this.acc -= stepMs2;
@@ -174,21 +237,29 @@ export class Runner {
       stepMs2 = 1000 / tpsFor(sim.tick);
       if (st !== this.curStage && !sim.over) { this.curStage = st; this.capT = 0; this.cardT = 0; this.transFlash = 1; audio.stage(); }
 
-      if (this.gsim && this.ghost && !this.gsim.over) {
-        const gj = this.gji < this.ghost.jumps.length && this.ghost.jumps[this.gji] === this.gsim.tick;
-        if (gj) this.gji++;
-        const gf = this.gsi < this.ghost.shots.length && this.ghost.shots[this.gsi] === this.gsim.tick;
-        if (gf) this.gsi++;
-        this.gsim.step(gj, gf);
-        this.gPrevH = this.gCurH;
-        this.gCurH = this.gsim.height();
+      if (this.gsim && this.ghost && !this.gsim.over && this.ghostRuns) {
+        if (this.gsim.needsGate()) {
+          // the ghost crossed the same airlocks: it carries their entropy. One it has no record of ends its run.
+          const gk = this.gsim.tick / SEG_TICKS;
+          const ge = this.ghost.gates?.[gk - 1];
+          if (ge === undefined) this.ghostRuns = false; else this.gsim.openGate(gk, ge);
+        }
+        if (this.ghostRuns) {
+          const gj = this.gji < this.ghost.jumps.length && this.ghost.jumps[this.gji] === this.gsim.tick;
+          if (gj) this.gji++;
+          const gf = this.gsi < this.ghost.shots.length && this.ghost.shots[this.gsi] === this.gsim.tick;
+          if (gf) this.gsi++;
+          this.gsim.step(gj, gf);
+          this.gPrevH = this.gCurH;
+          this.gCurH = this.gsim.height();
+        }
       }
       if (sim.over) {
         if (sim.dead) { audio.die(); audio.stopMusic(0.7); this.shake = 1; this.redFlash = 1; }
         else { audio.win(); audio.stopMusic(1.2); }
         this.phase = "end";
         this.endT = 0;
-      }
+      } else if (this.atAirlock()) break;
     }
   }
 
@@ -212,7 +283,7 @@ export class Runner {
       if (!this.finished && this.endT > 1.3) {
         this.finished = true;
         const s = this.sim;
-        this.onDone({ jumps: this.jumps, shots: this.shots, score: s.score, kills: s.kills, meat: s.meat, hp: s.hp, escaped: s.escaped, stage: levelOf(s.tick), ticks: s.tick });
+        this.onDone({ jumps: this.jumps, shots: this.shots, gates: this.fed.slice(), score: s.score, kills: s.kills, meat: s.meat, hp: s.hp, escaped: s.escaped, stage: levelOf(s.tick), ticks: s.tick });
       }
     }
   }
@@ -271,7 +342,24 @@ export class Runner {
     if (!attract) this.drawHud(ctx, stage);
     if (this.phase === "count") this.drawCount(ctx);
     if (this.phase === "play") this.drawPrompts(ctx, stage);
+    if (this.parked && this.phase === "play") this.drawAirlock(ctx);
     if (this.phase === "end") this.drawEnd(ctx);
+  }
+
+  /** the sealed airlock: the course beyond it is not written yet */
+  private drawAirlock(ctx: CanvasRenderingContext2D): void {
+    ctx.fillStyle = "rgba(6,12,28,0.66)";
+    ctx.fillRect(0, 0, W, H);
+    const pulse = 0.55 + 0.45 * Math.sin(this.clock * 4);
+    // two door leaves, closed
+    ctx.fillStyle = "rgba(24,38,70,0.9)";
+    ctx.fillRect(W / 2 - 150, 108, 148, 168);
+    ctx.fillRect(W / 2 + 2, 108, 148, 168);
+    ctx.fillStyle = `rgba(255,178,122,${0.25 + 0.35 * pulse})`;
+    ctx.fillRect(W / 2 - 3, 108, 6, 168);
+    px(ctx, `AIRLOCK ${this.parked}`, W / 2, 96, 13, "#ffb27a", "center");
+    px(ctx, "SEALED", W / 2, 206, 24, "#ffffff", "center");
+    px(ctx, this.note || "WAITING FOR THE NEXT STRETCH OF THE WORLD", W / 2, 306, 10, `rgba(143,182,232,${0.6 + 0.4 * pulse})`, "center");
   }
 
   private drawHud(ctx: CanvasRenderingContext2D, stage: number): void {

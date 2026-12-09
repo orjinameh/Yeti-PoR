@@ -21,7 +21,8 @@ if (j.effects?.status?.status && j.effects.status.status !== "success") { consol
 const changes = j.objectChanges ?? [];
 const pkg = changes.find((c) => c.type === "published")?.packageId;
 const find = (name) => changes.find((c) => c.type === "created" && String(c.objectType).endsWith(`::${name}`))?.objectId;
-const ids = { NEXT_PUBLIC_PACKAGE_ID: pkg, NEXT_PUBLIC_LEADERBOARD_ID: find("Leaderboard"), NEXT_PUBLIC_REGISTRY_ID: find("Registry") };
+// NEXT_PUBLIC_GATES=1 tells the app this package has airlocks (start_daily_run takes the registry and Random, runs are LIVE or HINDSIGHT).
+const ids = { NEXT_PUBLIC_PACKAGE_ID: pkg, NEXT_PUBLIC_LEADERBOARD_ID: find("Leaderboard"), NEXT_PUBLIC_REGISTRY_ID: find("Registry"), NEXT_PUBLIC_GATES: "1" };
 for (const [k, v] of Object.entries(ids)) if (!v) { console.error(`Could not find ${k} in the publish output. Digest: ${j.digest}`); process.exit(1); }
 
 const file = ".env.local";
