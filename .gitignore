@@ -3,5 +3,10 @@ node_modules
 .env.local
 move/build
 .vercel
+# generated: scripts/publish.mjs moves the old Published.toml and .env.local aside, tsc writes the build cache
 .publish-backup
 .env.local.bak
+move/Published.toml.old
+*.tsbuildinfo
+# a dump of on-chain objects from `sui client objects --json`
+/objects.json
