@@ -72,9 +72,9 @@ fun daily_finalize_awards_points_and_trophy() {
 
     // Both players claim a daily run; only A submits, so A is the sole entrant and wins.
     sc.next_tx(a);
-    proof_of_run::daily_run_for_testing(day, sc.ctx());
+    proof_of_run::legacy_daily_run_for_testing(day, sc.ctx());
     sc.next_tx(b);
-    proof_of_run::daily_run_for_testing(day, sc.ctx());
+    proof_of_run::legacy_daily_run_for_testing(day, sc.ctx());
 
     let seed = proof_of_run::daily_seed(day);
     let none: vector<u16> = vector[];
@@ -85,7 +85,7 @@ fun daily_finalize_awards_points_and_trophy() {
         let mut reg = sc.take_shared<proof_of_run::Registry>();
         let run = sc.take_from_sender<proof_of_run::Run>();
         let score = proof_of_run::replay(seed, &none, &none);
-        proof_of_run::submit_for_testing(&mut board, &mut reg, run, copy none, copy none, score, sc.ctx());
+        proof_of_run::submit_legacy_for_testing(&mut board, &mut reg, run, copy none, copy none, score, sc.ctx());
         ts::return_shared(board);
         ts::return_shared(reg);
     };
@@ -177,14 +177,14 @@ fun admin_grants_crown_and_daily_points_once_per_day() {
     let mut i = 0;
     while (i < 2) {
         sc.next_tx(a);
-        proof_of_run::daily_run_for_testing(day, sc.ctx());
+        proof_of_run::legacy_daily_run_for_testing(day, sc.ctx());
         sc.next_tx(a);
         {
             let mut board = sc.take_shared<proof_of_run::Leaderboard>();
             let mut reg = sc.take_shared<proof_of_run::Registry>();
             let run = sc.take_from_sender<proof_of_run::Run>();
             let score = proof_of_run::replay(seed, &none, &none);
-            proof_of_run::submit_for_testing(&mut board, &mut reg, run, copy none, copy none, score, sc.ctx());
+            proof_of_run::submit_legacy_for_testing(&mut board, &mut reg, run, copy none, copy none, score, sc.ctx());
             // idle run dies, so 1 base point only
             assert!(proof_of_run::reward_points(&reg, a) == 1);
             ts::return_shared(board);
@@ -202,7 +202,7 @@ fun multi_segment_run_continues_then_finishes() {
     let mut sc = ts::begin(a);
     proof_of_run::init_for_testing(sc.ctx());
     sc.next_tx(a);
-    proof_of_run::daily_run_for_testing(day, sc.ctx());
+    proof_of_run::legacy_daily_run_for_testing(day, sc.ctx());
     sc.next_tx(a);
     {
         let mut board = sc.take_shared<proof_of_run::Leaderboard>();
@@ -210,7 +210,7 @@ fun multi_segment_run_continues_then_finishes() {
         let run = sc.take_from_sender<proof_of_run::Run>();
         let jumps: vector<u16> = vector[44, 128, 165, 224, 265, 306, 343, 420, 508, 523, 550, 710, 766, 924, 939, 1058, 1172, 1259, 1597, 1633];
         let shots: vector<u16> = vector[58, 61, 78, 81, 197, 200, 349, 352, 390, 393, 432, 435, 452, 477, 480, 564, 586, 630, 674, 717, 738, 741, 778, 781, 820, 866, 869, 890, 893, 956, 979, 1027, 1030, 1108, 1124, 1127, 1186, 1189, 1229, 1270, 1319, 1336, 1390, 1415, 1437, 1456, 1481, 1504, 1528, 1548, 1570, 1608, 1642, 1645, 1701, 1704, 1726, 1751, 1754, 1770, 1789];
-        proof_of_run::submit_for_testing(&mut board, &mut reg, run, jumps, shots, 0, sc.ctx());
+        proof_of_run::submit_legacy_for_testing(&mut board, &mut reg, run, jumps, shots, 0, sc.ctx());
         ts::return_shared(board);
         ts::return_shared(reg);
     };
@@ -221,7 +221,7 @@ fun multi_segment_run_continues_then_finishes() {
         let run = sc.take_from_sender<proof_of_run::Run>();
         let jumps: vector<u16> = vector[47, 89, 334, 759, 793, 899, 1071, 1109, 1143, 1168, 1193, 1238, 1259, 1278, 1581, 1799];
         let shots: vector<u16> = vector[11, 14, 54, 57, 94, 97, 117, 142, 145, 161, 178, 197, 216, 233, 236, 258, 261, 277, 343, 359, 380, 383, 404, 407, 428, 447, 465, 485, 509, 528, 531, 567, 570, 584, 605, 621, 665, 687, 707, 710, 726, 729, 766, 806, 809, 823, 863, 907, 923, 926, 929, 946, 963, 983, 1001, 1018, 1021, 1024, 1040, 1085, 1120, 1205, 1287, 1308, 1326, 1348, 1364, 1367, 1370, 1386, 1389, 1392, 1409, 1429, 1432, 1435, 1447, 1450, 1453, 1465, 1468, 1471, 1488, 1510, 1513, 1516, 1549, 1617, 1638, 1641, 1644, 1658, 1681, 1684, 1687, 1701, 1724, 1727, 1730, 1772];
-        proof_of_run::submit_for_testing(&mut board, &mut reg, run, jumps, shots, 0, sc.ctx());
+        proof_of_run::submit_legacy_for_testing(&mut board, &mut reg, run, jumps, shots, 0, sc.ctx());
         ts::return_shared(board);
         ts::return_shared(reg);
     };
@@ -232,7 +232,7 @@ fun multi_segment_run_continues_then_finishes() {
         let run = sc.take_from_sender<proof_of_run::Run>();
         let jumps: vector<u16> = vector[];
         let shots: vector<u16> = vector[];
-        proof_of_run::submit_for_testing(&mut board, &mut reg, run, jumps, shots, 29832, sc.ctx());
+        proof_of_run::submit_legacy_for_testing(&mut board, &mut reg, run, jumps, shots, 29832, sc.ctx());
         ts::return_shared(board);
         ts::return_shared(reg);
     };

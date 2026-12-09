@@ -2,11 +2,11 @@
 import { PointerEvent as RPointerEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { useCurrentAccount, useCurrentClient, useDAppKit, useWallets } from "@mysten/dapp-kit-react";
 import { Transaction } from "@mysten/sui/transactions";
-import { findNewRun, readDayBoard, readLeaderboard, readProfilePoints, readRegistryTables, readSeason, waitTx, describeCreated, readRunTick, readMyItems, readGhost, type OwnedItem } from "@/lib/chain";
+import { findNewRun, readDayBoards, readLeaderboard, readProfilePoints, readRegistryTables, readSeason, waitTx, describeCreated, readRunTick, readRunTickStrict, readGate, readChainNow, readMyItems, readGhost, type OwnedItem } from "@/lib/chain";
 import Game, { Done, Ghost } from "./Game";
 import { Icon, Mark } from "./icons";
 import type { Runner } from "@/lib/runner.ts";
-import { PACKAGE_ID, LEADERBOARD_ID, REGISTRY_ID, RANDOM_ID, CLOCK_ID, MODULE } from "@/lib/config";
+import { PACKAGE_ID, LEADERBOARD_ID, REGISTRY_ID, RANDOM_ID, CLOCK_ID, MODULE, GATES } from "@/lib/config";
 import { replay } from "@/lib/engine.ts";
 import { audio } from "@/lib/audio.ts";
 import { dailySeed, utcDay, msUntilNextDay, fmtCountdown } from "@/lib/daily.ts";
@@ -14,10 +14,14 @@ import { encodeGhost, parseGhost, loadBest, saveBest } from "@/lib/ghost.ts";
 import { addRun, markVerified, loadHistory, bestRun, ghostOf, shareLink, extractCode, type RunRecord } from "@/lib/history.ts";
 import { STAGES } from "@/lib/art.ts";
 import { splitSegments, SEG_TICKS } from "@/lib/engine.ts";
+import { practiceGate } from "@/lib/airlock.ts";
+import { crossAirlock, newCrossing, type Crossing, type CrossingIO } from "@/lib/crossing.ts";
 
 type Screen = "boot" | "story" | "title" | "loading" | "run" | "pause" | "result" | "board" | "ghost" | "history";
 type Mode = "daily" | "free";
-type Session = { key: number; seed: bigint; runId: string | null; verified: boolean; ghost: Ghost | null; label: string };
+// live: a verified daily run whose airlocks are cycled on-chain as it plays. gates: a practice world (racing a recorded day)
+// whose airlocks are already known. Either way the sim is "gated": it parks at tick 1800, 3600, ... until it has the entropy.
+type Session = { key: number; seed: bigint; runId: string | null; verified: boolean; ghost: Ghost | null; label: string; day: number; live: boolean; gates: number[] | null };
 type Result = Done & { newBest: boolean; localOk: boolean };
 type Entry = { ok: boolean; msg: string; digest?: string };
 type Row = { player: string; score: string };
@@ -87,6 +91,8 @@ export default function Console() {
   const [log, setLog] = useState<Entry[]>([]);
   const [board, setBoard] = useState<Row[]>([]);
   const [dayRows, setDayRows] = useState<Row[]>([]);
+  const [lateRows, setLateRows] = useState<Row[]>([]);
+  const [airlock, setAirlock] = useState<{ k: number; msg: string; err: string | null } | null>(null);
   const [seasonRows, setSeasonRows] = useState<Row[]>([]);
   const [myPoints, setMyPoints] = useState<number | null>(null);
   const [tab, setTab] = useState<Tab>("all");
@@ -103,6 +109,8 @@ export default function Console() {
   const [items, setItems] = useState<OwnedItem[] | null>(null);
   const [itemsBusy, setItemsBusy] = useState(false);
   const lastRunId = useRef<string | null>(null);
+  const crossRef = useRef<Crossing | null>(null);
+  const crossing = useRef(false);
   const pendingGhost = useRef<string | null>(null);
   const [loadPct, setLoadPct] = useState(0);
   const [loadMsg, setLoadMsg] = useState("");
@@ -193,12 +201,16 @@ export default function Console() {
   }, [screen]);
 
   // ---------- sessions ----------
-  const newSession = useCallback((seed: bigint, label: string, runId: string | null = null, verified = false) => {
-    setSession((s) => ({ key: (s?.key ?? 0) + 1, seed, runId, verified, ghost: loadBest(seed) ?? null, label }));
+  const newSession = useCallback((seed: bigint, label: string, runId: string | null = null, verified = false, day = 0) => {
+    const ghost = loadBest(seed) ?? null;
+    const live = verified && GATES && day > 0;
+    // racing a recorded day: its airlocks are known, so that world can be replayed exactly
+    const gates = !live && ghost?.gates && ghost.gates.length > 0 ? ghost.gates : null;
+    setSession((s) => ({ key: (s?.key ?? 0) + 1, seed, runId, verified, ghost, label, day, live, gates }));
   }, []);
 
   const attract = useCallback((m: Mode, d: number) => {
-    if (m === "daily") newSession(dailySeed(d), `DAILY CHALLENGE - DAY ${d}`);
+    if (m === "daily") newSession(dailySeed(d), GATES ? `PRACTICE COURSE - DAY ${d}` : `DAILY CHALLENGE - DAY ${d}`);
     else newSession(BigInt(Math.floor(Math.random() * 2147483648)), "FREE RUN");
   }, [newSession]);
 
@@ -232,6 +244,9 @@ export default function Console() {
     setResult(null);
     setSubmitted(false);
     setEarned([]);
+    setAirlock(null);
+    crossRef.current = null;
+    crossing.current = false;
     setLoadPct(0);
     setTip(Math.floor(Math.random() * TIPS.length));
     setScreen("loading");
@@ -243,7 +258,8 @@ export default function Console() {
       let step = "building transaction";
       try {
         const tx = new Transaction();
-        if (m === "daily") tx.moveCall({ target: `${PACKAGE_ID}::${MODULE}::start_daily_run`, arguments: [tx.object(CLOCK_ID)] });
+        // with airlocks the day's first run also cycles airlock 0 (sui::random), so the call needs the registry and Random too
+        if (m === "daily") tx.moveCall({ target: `${PACKAGE_ID}::${MODULE}::start_daily_run`, arguments: GATES ? [tx.object(REGISTRY_ID), tx.object(CLOCK_ID), tx.object(RANDOM_ID)] : [tx.object(CLOCK_ID)] });
         else tx.moveCall({ target: `${PACKAGE_ID}::${MODULE}::start_run`, arguments: [tx.object(RANDOM_ID)] });
         step = "wallet signing and sending";
         const { digest } = await signAndExec({ transaction: tx });
@@ -259,8 +275,8 @@ export default function Console() {
           if (!f) throw new Error("Run object not found yet. Check NEXT_PUBLIC_PACKAGE_ID matches the published package.");
           return f;
         });
-        newSession(run.seed, m === "daily" ? `VERIFIED DAILY - DAY ${d}` : "VERIFIED RUN", run.objectId, true);
-        push({ ok: true, msg: m === "daily" ? "Daily run started. Seed derived on-chain from the date." : "Run started. Seed from sui::random.", digest });
+        newSession(run.seed, m === "daily" ? (GATES ? `AIRLOCK DAILY - DAY ${d}` : `VERIFIED DAILY - DAY ${d}`) : "VERIFIED RUN", run.objectId, true, run.day);
+        push({ ok: true, msg: m === "daily" ? (GATES ? "Daily run started. Today's world is keyed by airlock 0; every 1,800 ticks the run stops at the next airlock." : "Daily run started. Seed derived on-chain from the date.") : "Run started. Seed from sui::random.", digest });
         setLoadMsg("SEED LOCKED");
         await fill(900, 0.12);
       } catch (e: any) {
@@ -284,9 +300,10 @@ export default function Console() {
   const onDone = useCallback((d: Done) => {
     const s = sessionRef.current;
     if (!s) return;
-    const newBest = saveBest(s.seed, d.score, d.jumps, d.shots);
-    lastRunId.current = addRun({ seed: s.seed.toString(), score: d.score, jumps: d.jumps, shots: d.shots, ticks: d.ticks, mode: st.current.mode });
-    setResult({ ...d, newBest, localOk: replay(s.seed, d.jumps, d.shots) === d.score });
+    const gated = s.live || !!s.gates;
+    const newBest = saveBest(s.seed, d.score, d.jumps, d.shots, d.gates);
+    lastRunId.current = addRun({ seed: s.seed.toString(), score: d.score, jumps: d.jumps, shots: d.shots, ticks: d.ticks, mode: st.current.mode, ...(d.gates.length > 0 ? { gates: d.gates } : {}) });
+    setResult({ ...d, newBest, localOk: replay(s.seed, d.jumps, d.shots, gated ? d.gates : undefined) === d.score });
     try { localStorage.setItem("yeti:tut", "1"); } catch { /* ignore */ }
     setTutDone(true);
     setScreen("result");
@@ -299,11 +316,15 @@ export default function Console() {
     try {
       const claimed = forge ? result.score + 1000 : result.score;
       // Long runs are verified one 1,800-tick segment per transaction; the last segment carries the score.
-      const segs = splitSegments(result.jumps, result.shots, result.ticks);
+      // (A run that reached the cap ends exactly on a segment boundary, so it is not "dead" in a further segment.)
+      const segs = splitSegments(result.jumps, result.shots, result.ticks, !result.escaped);
       let earned: string[] = [];
       let lastDigest = "";
       // resume after an interrupted or rejected submit: skip segments the chain has already verified
-      const from = Math.min(segs.length - 1, Math.floor((await readRunTick(client, s.runId)) / SEG_TICKS));
+      // An airlock run committed its earlier segments while it played, so usually only the last one is left. Its read must
+      // not guess: taking a failed read for "nothing committed" would resend segment 0 into the run's later segments.
+      const chainTick = s.live ? await retry(() => readRunTickStrict(client, s.runId!)) : await readRunTick(client, s.runId);
+      const from = Math.min(segs.length - 1, Math.floor(chainTick / SEG_TICKS));
       for (let i = from; i < segs.length; i++) {
         const last = i === segs.length - 1;
         setSubMsg(segs.length > 1 ? `Part ${i + 1} of ${segs.length}: confirm in your wallet` : "");
@@ -332,6 +353,53 @@ export default function Console() {
     setBusy(false);
   };
 
+  // ---------- airlocks ----------
+  // The Runner parks at tick k * 1800. Here the segment just played is committed and airlock k is cycled (lib/crossing.ts
+  // has the order of events and the tests); then the run gets the airlock's entropy and plays on.
+  const cross = async (k: number) => {
+    const s = sessionRef.current, r = runnerRef.current;
+    if (!s?.live || !s.runId || !r || crossing.current) return;
+    crossing.current = true;
+    const runId = s.runId, d = s.day;
+    if (!crossRef.current || crossRef.current.k !== k) crossRef.current = newCrossing(k);
+    const say = (msg: string) => { r.setAirlockNote(msg); setAirlock({ k, msg, err: null }); };
+    say("COMMITTING YOUR LAST SEGMENT");
+    const io: CrossingIO = {
+      now: () => Date.now(),
+      chainNow: () => readChainNow(client),
+      readGate: (j) => readGate(client, REGISTRY_ID, PACKAGE_ID, d, j),
+      readTick: () => readRunTickStrict(client, runId),
+      sleep: (ms) => new Promise<void>((res) => setTimeout(res, ms)),
+      status: say,
+      cancelled: () => runnerRef.current !== r,
+      send: async ({ commit, open }) => {
+        const tx = new Transaction();
+        if (commit) tx.moveCall({ target: `${PACKAGE_ID}::${MODULE}::submit_run`, arguments: [tx.object(LEADERBOARD_ID), tx.object(REGISTRY_ID), tx.object(runId), tx.pure.vector("u16", commit.jumps), tx.pure.vector("u16", commit.shots), tx.pure.u64(0)] });
+        // the call that draws sui::random must be the last command of the transaction
+        if (open) tx.moveCall({ target: `${PACKAGE_ID}::${MODULE}::open_gate`, arguments: [tx.object(REGISTRY_ID), tx.object(CLOCK_ID), tx.object(RANDOM_ID), tx.pure.u64(d), tx.pure.u64(k)] });
+        const { digest } = await signAndExec({ transaction: tx });
+        let w: Awaited<ReturnType<typeof waitTx>>;
+        try { w = await retry(() => waitTx(client, digest)); }
+        catch (e: any) { throw Object.assign(new Error(`could not confirm ${short(digest)}: ${e?.message ?? e}`), { unsure: true }); }
+        if (!w.ok) throw new Error(`Transaction failed on-chain: ${w.error}`);
+        push({ ok: true, msg: commit && open ? `Airlock ${k}: segment ${k - 1} committed and the airlock cycled.` : commit ? `Airlock ${k}: segment ${k - 1} committed.` : `Airlock ${k} cycled.`, digest });
+      },
+    };
+    try {
+      const { jumps, shots } = r.log();
+      const gate = await crossAirlock(io, crossRef.current, jumps, shots);
+      r.feedGate(k, gate.entropy);
+      setAirlock(null);
+    } catch (e: any) {
+      if (runnerRef.current === r) {
+        const msg = String(e?.message ?? e);
+        setAirlock({ k, msg: "", err: /reject|denied|declin|cancel|closed/i.test(msg) ? "The wallet request was refused or closed. The run is held at the airlock." : msg });
+      }
+    } finally {
+      crossing.current = false;
+    }
+  };
+
   const loadBoard = useCallback(async () => {
     if (!LEADERBOARD_ID) return;
     try {
@@ -341,7 +409,9 @@ export default function Console() {
     try {
       const t = await readRegistryTables(client, REGISTRY_ID);
       setMyPoints(acct ? await readProfilePoints(client, t.profiles, acct.address) : null);
-      setDayRows(await readDayBoard(client, t.days, utcDay(Date.now())));
+      const boards = await readDayBoards(client, t.days, utcDay(Date.now()));
+      setDayRows(boards.live);
+      setLateRows(boards.late);
       setSeasonRows(await readSeason(client, t.season));
     } catch { /* ignore */ }
   }, [client, acct]);
@@ -455,12 +525,12 @@ export default function Console() {
     if (!s) return;
     const b = loadBest(s.seed);
     if (!b) return flash("Finish a run on this seed first");
-    copy(encodeGhost(s.seed, b.jumps, b.shots), "Ghost code copied");
+    copy(encodeGhost(s.seed, b.jumps, b.shots, b.gates), "Ghost code copied");
   };
   const importGhost = () => {
     const g = parseGhost(extractCode(ghostCode));
     if (!g) return flash("That ghost code is not valid");
-    saveBest(g.seed, g.score, g.jumps, g.shots);
+    saveBest(g.seed, g.score, g.jumps, g.shots, g.gates);
     newSession(BigInt(g.seed), `GHOST MATCH - TARGET ${g.score}`);
     setGhostCode("");
     flash(`Ghost loaded. Score ${g.score} re-computed locally.`);
@@ -484,7 +554,7 @@ export default function Console() {
   };
   const raceRun = (r: RunRecord) => {
     audio.click();
-    saveBest(r.seed, r.score, r.jumps, r.shots);
+    saveBest(r.seed, r.score, r.jumps, r.shots, r.gates);
     newSession(BigInt(r.seed), `GHOST MATCH - TARGET ${r.score}`);
     flash(`Ghost loaded. Beat ${r.score.toLocaleString()}.`);
     setScreen("title");
@@ -499,9 +569,9 @@ export default function Console() {
       const day = tab === "today" ? utcDay(Date.now()) : 0;
       const raw = await readGhost(client, REGISTRY_ID, PACKAGE_ID, day, player);
       if (!raw) return flash("No ghost stored for this player. Only runs submitted on the current contract have one.");
-      const g = parseGhost(encodeGhost(BigInt(raw.seed), raw.jumps, raw.shots)); // re-computes the score by replaying
+      const g = parseGhost(encodeGhost(BigInt(raw.seed), raw.jumps, raw.shots, raw.gates)); // re-computes the score by replaying
       if (!g) return flash("That ghost could not be replayed");
-      saveBest(g.seed, g.score, g.jumps, g.shots);
+      saveBest(g.seed, g.score, g.jumps, g.shots, g.gates);
       newSession(BigInt(g.seed), `CHALLENGE ${short(player)} - TARGET ${g.score}`);
       flash(`Ghost loaded. Beat ${g.score.toLocaleString()}.`);
       setScreen("title");
@@ -586,7 +656,30 @@ export default function Console() {
 
         {/* ---------- screen ---------- */}
         <main className="screen">
-          {session && <Game key={session.key} seed={session.seed} ghost={session.ghost} tutorial={!tutDone} runnerRef={runnerRef} onDone={onDone} />}
+          {session && (
+            <Game
+              key={session.key} seed={session.seed} ghost={session.ghost} tutorial={!tutDone}
+              gated={session.live || !!session.gates}
+              autoGate={session.gates ? (k) => session.gates![k - 1] ?? practiceGate(session.seed, k) : undefined}
+              onAirlock={cross}
+              runnerRef={runnerRef} onDone={onDone}
+            />
+          )}
+
+          {/* an airlock that could not be cycled (the canvas itself shows the sealed door and the progress) */}
+          {screen === "run" && airlock?.err && (
+            <div className="ov dim">
+              <div className="panel narrow">
+                <div className="p-head"><h2>AIRLOCK {airlock.k}</h2><span>HELD SHUT</span></div>
+                <div className="p-body col">
+                  <div className="status bad" style={{ wordBreak: "break-word", userSelect: "text" }}>{airlock.err}</div>
+                  <p className="note">Nothing is lost while this page stays open: the run is held at the airlock and the segments before it are already on-chain. Try again when the wallet or the network is ready.</p>
+                  <button className="mbtn primary" onClick={() => cross(airlock.k)}><b>TRY AGAIN</b></button>
+                  <button className="mbtn" onClick={goTitle}><b>QUIT TO MENU</b></button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* boot: splash -> loading -> press start */}
           {screen === "boot" && (
@@ -642,9 +735,9 @@ export default function Console() {
               <nav className="t-menu">
                 <button className="mbtn primary" onClick={() => launch(false)}><b>RUN</b><small>Practice. Free, no wallet.</small></button>
                 <button className="mbtn warm" disabled={!acct || !configured} onClick={() => launch(true)}>
-                  <b>VERIFIED RUN</b><small>{!configured ? "Contract not configured" : acct ? "Mints a receipt, can rank" : "Connect a wallet first"}</small>
+                  <b>VERIFIED RUN</b><small>{!configured ? "Contract not configured" : acct ? (GATES && mode === "daily" ? "Airlock run: one signature per airlock" : "Mints a receipt, can rank") : "Connect a wallet first"}</small>
                 </button>
-                <button className="mbtn" onClick={toggleMode}><b>MODE: {mode === "daily" ? "DAILY CHALLENGE" : "FREE RUN"}</b><small>{mode === "daily" ? "Same course for everyone today" : "New random course each run"}</small></button>
+                <button className="mbtn" onClick={toggleMode}><b>MODE: {mode === "daily" ? "DAILY CHALLENGE" : "FREE RUN"}</b><small>{mode === "daily" ? (GATES ? "One world for everyone, sealed in airlocks" : "Same course for everyone today") : "New random course each run"}</small></button>
                 <div className="mrow">
                   <button className="mbtn half" onClick={() => open("board")}><b>LEADERBOARD</b></button>
                   <button className="mbtn half" onClick={() => open("ghost")}><b>GHOST</b></button>
@@ -720,7 +813,10 @@ export default function Console() {
                   <div className="status ok"><b>EARNED</b> {earned.join("  |  ")}. Achievements are soulbound (not tradable); cosmetics can be traded. See HISTORY.</div>
                 )}
                 {session.verified && session.runId && !submitted && (
-                  <p className="note note-in">Verified runs mint a receipt. Your first verified run also gives a free Ice Shard, and daily runs earn reward points toward rarer cosmetics.{result.ticks > SEG_TICKS ? ` Long run: it is verified in ${Math.ceil(result.ticks / SEG_TICKS)} parts, one signature each.` : ""}</p>
+                  <p className="note note-in">Verified runs mint a receipt. Your first verified run also gives a free Ice Shard, and daily runs earn reward points toward rarer cosmetics.{!session.live && result.ticks > SEG_TICKS ? ` Long run: it is verified in ${Math.ceil(result.ticks / SEG_TICKS)} parts, one signature each.` : ""}</p>
+                )}
+                {session.live && session.runId && !submitted && (
+                  <p className="note note-in">Your earlier segments were committed at each airlock, so one signature is left. Submit now to rank LIVE: once anyone cycles the next airlock, this run is ranked as HINDSIGHT. It still earns a receipt and a ghost, but it cannot win the day.</p>
                 )}
                 {log[0] && (
                   <div className={`status ${log[0].ok ? "ok" : "bad"}`}>
@@ -758,17 +854,26 @@ export default function Console() {
                   const rows = tab === "all" ? board : tab === "today" ? dayRows : seasonRows;
                   const unit = tab === "season" ? "POINTS" : "SCORE";
                   const missing = tab === "all" ? !LEADERBOARD_ID : !REGISTRY_ID;
-                  return (
-                    <div className="table">
-                      <div className={`tr th ${tab !== "season" && REGISTRY_ID ? "ch" : ""}`}><span>RANK</span><span>PLAYER</span><span>{unit}</span>{tab !== "season" && REGISTRY_ID && <span />}</div>
-                      {rows.length === 0 && <div className="tr empty"><span>{missing ? "Contract not configured yet." : tab === "season" ? "No points yet. Finalize a finished day to award them." : "No verified runs yet. Be the first."}</span></div>}
-                      {rows.map((b, i) => (
-                        <div key={i} className={`tr ${tab !== "season" && REGISTRY_ID ? "ch" : ""} ${acct && String(b.player) === acct.address ? "me" : ""}`}>
-                          <span>{String(i + 1).padStart(2, "0")}</span><span>{short(String(b.player))}</span><span>{Number(b.score).toLocaleString()}</span>
-                          {tab !== "season" && REGISTRY_ID && <button className="chal" disabled={busy} onClick={() => challenge(String(b.player))}>CHALLENGE</button>}
-                        </div>
-                      ))}
+                  const renderRow = (b: Row, i: number) => (
+                    <div key={i} className={`tr ${tab !== "season" && REGISTRY_ID ? "ch" : ""} ${acct && String(b.player) === acct.address ? "me" : ""}`}>
+                      <span>{String(i + 1).padStart(2, "0")}</span><span>{short(String(b.player))}</span><span>{Number(b.score).toLocaleString()}</span>
+                      {tab !== "season" && REGISTRY_ID && <button className="chal" disabled={busy} onClick={() => challenge(String(b.player))}>CHALLENGE</button>}
                     </div>
+                  );
+                  return (
+                    <>
+                      <div className="table">
+                        <div className={`tr th ${tab !== "season" && REGISTRY_ID ? "ch" : ""}`}><span>RANK</span><span>PLAYER</span><span>{tab === "today" && GATES ? "LIVE" : unit}</span>{tab !== "season" && REGISTRY_ID && <span />}</div>
+                        {rows.length === 0 && <div className="tr empty"><span>{missing ? "Contract not configured yet." : tab === "season" ? "No points yet. Finalize a finished day to award them." : "No verified runs yet. Be the first."}</span></div>}
+                        {rows.map(renderRow)}
+                      </div>
+                      {tab === "today" && lateRows.length > 0 && (
+                        <div className="table">
+                          <div className={`tr th ${REGISTRY_ID ? "ch" : ""}`}><span>RANK</span><span>HINDSIGHT</span><span>SCORE</span>{REGISTRY_ID && <span />}</div>
+                          {lateRows.map(renderRow)}
+                        </div>
+                      )}
+                    </>
                   );
                 })()}
                 {tab === "season" && REGISTRY_ID && acct && (
@@ -783,7 +888,7 @@ export default function Console() {
                   </div>
                 )}
                 {tab !== "season" && <p className="note note-in">Tap CHALLENGE to race a player's best verified ghost on its seed. Only runs submitted on the current contract have a ghost.</p>}
-                {tab === "today" && <p className="note note-in">Daily boards keep each player's best verified score. Winners of finished days earn season points (5 / 3 / 1) and a Trophy.</p>}
+                {tab === "today" && <p className="note note-in">Daily boards keep each player's best verified score. Winners of finished days earn season points (5 / 3 / 1) and a Trophy.{GATES ? " LIVE runs were committed before the next airlock existed, so nothing beyond it could be planned against: only they can win the day. HINDSIGHT runs are listed apart." : ""}</p>}
                 <div className="p-foot">
                   <button className="mbtn" onClick={() => { audio.click(); setScreen(back); }}><b>BACK</b></button>
                   {tab !== "all" && REGISTRY_ID && acct && <button className="mbtn warm" disabled={busy} onClick={finalizeYesterday}><b>FINALIZE YESTERDAY</b></button>}
@@ -798,7 +903,7 @@ export default function Console() {
                 <div className="p-head"><h2>GHOST RACING</h2><span>RACE ANY RUN ON ITS OWN SEED</span></div>
                 <div className="p-body col">
                   <p className="note">Your best run on a seed replays as a see-through ghost the next time you play that seed. To share one: finish a run, then tap COPY GHOST (or open HISTORY, pick any run, and tap COPY or SHARE). Send the code or link to a friend. To race one: paste the code or link below. The score is re-computed here on import, so a code cannot lie.</p>
-                  <input className="field" placeholder="Paste a ghost code (YG2:...)" value={ghostCode} onChange={(e) => setGhostCode(e.target.value)} spellCheck={false} />
+                  <input className="field" placeholder="Paste a ghost code (YG2:... or YG3:...)" value={ghostCode} onChange={(e) => setGhostCode(e.target.value)} spellCheck={false} />
                 </div>
                 <div className="p-foot">
                   <button className="mbtn primary" disabled={!ghostCode} onClick={importGhost}><b>RACE THIS GHOST</b></button>

@@ -5,6 +5,8 @@ import { encodeGhost } from "./ghost.ts";
 export type RunRecord = {
   id: string; t: number; seed: string; score: number; jumps: number[]; shots: number[]; ticks: number;
   mode: "daily" | "free"; verified: boolean; digest?: string;
+  /** entropy of the airlocks the run crossed (day worlds only), needed to replay it */
+  gates?: number[];
 };
 
 const KEY = "yeti:history1";
@@ -38,7 +40,7 @@ export function markVerified(id: string | null, digest: string): void {
 
 export const bestRun = (list: RunRecord[]): RunRecord | null => list.reduce<RunRecord | null>((b, r) => (!b || r.score > b.score ? r : b), null);
 
-export const ghostOf = (r: RunRecord): string => encodeGhost(BigInt(r.seed), r.jumps, r.shots);
+export const ghostOf = (r: RunRecord): string => encodeGhost(BigInt(r.seed), r.jumps, r.shots, r.gates);
 
 /** A link that opens the game with the ghost ready to race. Null when the code is too long for a URL. */
 export function shareLink(code: string): string | null {

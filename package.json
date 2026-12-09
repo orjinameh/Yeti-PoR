@@ -6,7 +6,11 @@
     "dev": "next dev",
     "build": "next build",
     "vectors": "node --experimental-strip-types scripts/vectors.ts",
+    "vectors:airlock": "node --experimental-strip-types scripts/airlock-vectors.ts",
+    "sniper": "node --experimental-strip-types scripts/sniper.ts",
+    "test:crossing": "node --experimental-strip-types scripts/crossing-test.ts",
     "move:test": "cd move && sui move test",
+    "test": "npm run move:test && npm run test:crossing",
     "publish:testnet": "node scripts/publish.mjs",
     "setup:displays": "node scripts/setup-displays.mjs"
   },

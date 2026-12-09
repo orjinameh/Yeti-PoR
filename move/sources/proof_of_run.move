@@ -1,5 +1,12 @@
-/// Yeti Proof-of-Run v2: Subject Y-7 escapes Halcyon Station; the score is replay-verified on-chain.
+/// Yeti Proof-of-Run v3: Subject Y-7 escapes Halcyon Station; the score is replay-verified on-chain.
 /// The physics below MUST stay identical to lib/engine.ts (integer-only, no signed math).
+///
+/// AIRLOCKS. A daily world is not written in advance. Its seed is the public daily seed re-keyed by airlock 0
+/// (cycled by the day's first run), and every later segment k is re-keyed by airlock k. An airlock holds entropy
+/// from sui::random, so it does not exist until someone cycles it, and airlock k cannot cycle before airlock k-1
+/// has been open for GATE_MS (the fastest a segment can physically be played). A run that is committed while the
+/// next airlock is still sealed is LIVE: nothing past that point existed when its log was fixed. Hindsight runs
+/// (the next airlock was already open) still count, but on their own board, and never win the daily trophy.
 module proof_of_run::proof_of_run;
 
 use std::string::String;
@@ -16,8 +23,10 @@ const MAX_TICKS: u64 = 108000;
 const SEG_TICKS: u64 = 1800;
 const STAGE_TICKS: u64 = 450;
 const MAX_ENTRIES: u64 = 10;
-/// Runs whose input log is longer than this (jumps + shots) are not stored as ghosts.
-const MAX_GHOST_LOG: u64 = 8000;
+/// Runs whose input log is longer than this (jumps + shots) are not stored as ghosts. A flawless 3-hour run is
+/// about 8,000 inputs, so the old cap of 8,000 silently dropped exactly the runs most worth keeping. 24,000 u32s is
+/// 96 KB, well inside Sui's 256 KB object limit.
+const MAX_GHOST_LOG: u64 = 24000;
 const HP_MAX: u64 = 5;
 const INV_TICKS: u64 = 6;
 const SHOT_CD: u64 = 3;
@@ -31,7 +40,22 @@ const E_POINTS: u64 = 6;
 const E_SOLD_OUT: u64 = 7;
 const E_NOT_FOR_SALE: u64 = 8;
 const E_BAD_KIND: u64 = 9;
+/// Segment k needs airlock k and it has not been cycled yet.
+const E_GATE_CLOSED: u64 = 10;
+/// Airlock k-1 has not been open for GATE_MS yet.
+const E_GATE_EARLY: u64 = 11;
+const E_GATE_OPEN: u64 = 12;
+/// Airlocks exist for k in 1..=SEGS, for days that have started.
+const E_GATE_RANGE: u64 = 13;
+/// Airlock k-1 must be cycled first (airlock 0 is cycled by starting the day's first run).
+const E_GATE_ORDER: u64 = 14;
 const DAY_MS: u64 = 86400000;
+/// Segments in a full run. Airlock k keys segment k (k >= 1); airlock SEGS is the exit seal: it is never needed to play,
+/// it only exists so a run that reaches the 3-hour cap can still be tested for liveness.
+const SEGS: u64 = 60;
+/// An airlock needs this long to cycle: SEG_TICKS at the game's top speed (18 ticks/s) = 100 s. Nothing can be
+/// committed faster than it can be played.
+const GATE_MS: u64 = 100000;
 
 // Cosmetic kinds: 0 Ice Shard (common), 1 Frozen Helm (rare), 2 Glacier Armor (epic), 3 Eternal Crown (legendary).
 // Kinds 0-2 can be bought with reward points; kind 3 is only granted (season winners, events, tournaments).
@@ -44,13 +68,19 @@ const CAP_CROWN: u64 = 100;
 
 const PROFILE: vector<u64> = vector[9, 16, 22, 27, 30, 31, 31, 30, 27, 22, 16, 9];
 
-/// day = 0 for free runs, otherwise the UTC day number of the daily challenge.
+/// day = 0 for free runs, otherwise the UTC day number of the daily challenge. A daily run's seed is the world seed
+/// (daily seed XOR airlock 0) and its segments k >= 1 are keyed by airlock k, see GateKey.
 /// jumps/shots are the ABSOLUTE ticks of every input so far (capped), kept so the finished run can be raced as a ghost.
 public struct Run has key { id: UID, seed: u64, day: u64, st: SimState, jumps: vector<u32>, shots: vector<u32> }
 
 /// Best ghost per (day, player), stored as dynamic fields on the Registry. day 0 = the player's best ever run.
 public struct GhostKey has copy, drop, store { day: u64, player: address }
-public struct GhostRec has store, drop { seed: u64, score: u64, jumps: vector<u32>, shots: vector<u32> }
+/// `gates` = entropy of airlocks 1..k that the run crossed, so a ghost replays without reading the gates again.
+public struct GhostRec has store, drop { seed: u64, score: u64, jumps: vector<u32>, shots: vector<u32>, gates: vector<u32> }
+
+/// One airlock of one daily world, stored as a dynamic field on the Registry. Never removed, so old days stay replayable.
+public struct GateKey has copy, drop, store { day: u64, k: u64 }
+public struct Gate has store { entropy: u64, opened_ms: u64, opener: address }
 
 /// Simulation state carried between segments. Mirrors Sim in lib/engine.ts.
 public struct SimState has store, copy, drop {
@@ -70,14 +100,16 @@ public struct SimState has store, copy, drop {
 }
 
 /// SOULBOUND (key only, no store): the module can mint it to a player but nobody can transfer or sell it.
-public struct Receipt has key { id: UID, seed: u64, score: u64, day: u64 }
+/// `live` (daily runs only): the run was committed at the frontier of its world, see submit_inner.
+public struct Receipt has key { id: UID, seed: u64, score: u64, day: u64, live: bool }
 
 public struct Entry has copy, drop, store { player: address, score: u64 }
 
 public struct Leaderboard has key { id: UID, entries: vector<Entry> }
 
-/// One top-10 per UTC day (best score per player) plus season points per player.
-public struct DayBoard has store { entries: vector<Entry>, finalized: bool }
+/// Two top-10s per UTC day (best score per player): `entries` for live runs (they compete for the trophy) and `late`
+/// for hindsight runs. Season points per player are kept in the Registry.
+public struct DayBoard has store { entries: vector<Entry>, finalized: bool, late: vector<Entry> }
 
 /// Reward points are earned once per UTC day per player (first verified daily run), which stops farming.
 public struct Profile has store { points: u64, last_day: u64, streak: u64, welcomed: bool, ach: u64 }
@@ -216,29 +248,35 @@ fun sort_desc(v: &mut vector<Entry>) {
     };
 }
 
-fun record_day(reg: &mut Registry, day: u64, player: address, score: u64) {
-    if (!reg.days.contains(day)) {
-        reg.days.add(day, DayBoard { entries: vector[], finalized: false });
-    };
-    let b = reg.days.borrow_mut(day);
-    assert!(!b.finalized, E_DAY_FINALIZED);
-    let n = b.entries.length();
+/// Best score per player on one board, top MAX_ENTRIES. Ties keep submission order (stable sort, strict `>`).
+fun upsert(entries: &mut vector<Entry>, player: address, score: u64) {
+    let n = entries.length();
     let mut i = 0;
     let mut found = false;
     while (i < n) {
-        if (b.entries[i].player == player) {
+        if (entries[i].player == player) {
             found = true;
-            if (score > b.entries[i].score) {
-                let e = &mut b.entries[i];
+            if (score > entries[i].score) {
+                let e = &mut entries[i];
                 e.score = score;
             };
             break
         };
         i = i + 1;
     };
-    if (!found) b.entries.push_back(Entry { player, score });
-    sort_desc(&mut b.entries);
-    while (b.entries.length() > MAX_ENTRIES) { b.entries.pop_back(); };
+    if (!found) entries.push_back(Entry { player, score });
+    sort_desc(entries);
+    while (entries.length() > MAX_ENTRIES) { entries.pop_back(); };
+}
+
+/// `live` runs go on the board that competes for the trophy, hindsight runs on `late`.
+fun record_day(reg: &mut Registry, day: u64, player: address, score: u64, live: bool) {
+    if (!reg.days.contains(day)) {
+        reg.days.add(day, DayBoard { entries: vector[], finalized: false, late: vector[] });
+    };
+    let b = reg.days.borrow_mut(day);
+    assert!(!b.finalized, E_DAY_FINALIZED);
+    if (live) upsert(&mut b.entries, player, score) else upsert(&mut b.late, player, score);
 }
 
 fun add_points(reg: &mut Registry, player: address, pts: u64) {
@@ -318,7 +356,8 @@ entry fun grant(_: &AdminCap, reg: &mut Registry, kind: u8, season: u64, to: add
     mint_cosmetic(reg, kind, season, to, ctx);
 }
 
-/// Anyone can finalize a day once it has ended: top 3 get season points (5/3/1), the winner gets a Trophy.
+/// Anyone can finalize a day once it has ended: the top 3 LIVE runs get season points (5/3/1) and the winner gets a
+/// Trophy. Hindsight runs are listed on the day's `late` board but cannot win. Aborts E_NO_DAY if no live run exists.
 entry fun finalize_day(reg: &mut Registry, clock: &Clock, day: u64, ctx: &mut TxContext) {
     assert!(day < clock.timestamp_ms() / DAY_MS, E_DAY_OPEN);
     assert!(reg.days.contains(day), E_NO_DAY);
@@ -344,13 +383,60 @@ entry fun finalize_day(reg: &mut Registry, clock: &Clock, day: u64, ctx: &mut Tx
         j = j + 1;
     };
     transfer::transfer(
-        Trophy { id: object::new(ctx), day, seed: daily_seed(day), score: top_score },
+        Trophy { id: object::new(ctx), day, seed: world_seed(reg, day), score: top_score },
         winners[0],
     );
 }
 
 /// Daily challenge seed. MUST match dailySeed() in lib/daily.ts.
 public fun daily_seed(day: u64): u64 { (day * 2654435761 + 40503) % 2147483648 }
+
+/// The seed a daily run actually plays: the public daily seed re-keyed by airlock 0, the day's opening entropy.
+/// The daily seed formula is public and predictable for any future day, this value is not: it does not exist until
+/// the day's first run cycles airlock 0.
+fun world_seed(reg: &Registry, day: u64): u64 {
+    let k0 = GateKey { day, k: 0 };
+    if (df::exists_(&reg.id, k0)) daily_seed(day) ^ df::borrow<GateKey, Gate>(&reg.id, k0).entropy
+    else daily_seed(day)
+}
+
+fun add_gate(reg: &mut Registry, day: u64, k: u64, entropy: u64, now: u64, opener: address) {
+    df::add(&mut reg.id, GateKey { day, k }, Gate { entropy, opened_ms: now, opener });
+}
+
+/// Entropy of an airlock that must already be open (aborts E_GATE_CLOSED otherwise).
+fun gate_entropy(reg: &Registry, day: u64, k: u64): u64 {
+    let key = GateKey { day, k };
+    assert!(df::exists_(&reg.id, key), E_GATE_CLOSED);
+    df::borrow<GateKey, Gate>(&reg.id, key).entropy
+}
+
+/// Who may cycle airlock k of `day`, and when. Only days that have started have airlocks (nobody can pre-open
+/// tomorrow's world), airlocks open in order, and each needs GATE_MS after the previous one.
+fun check_gate_schedule(reg: &Registry, now: u64, day: u64, k: u64) {
+    assert!(day >= 1 && day <= now / DAY_MS, E_GATE_RANGE);
+    assert!(k >= 1 && k <= SEGS, E_GATE_RANGE);
+    assert!(!df::exists_(&reg.id, GateKey { day, k }), E_GATE_OPEN);
+    let before = GateKey { day, k: k - 1 };
+    assert!(df::exists_(&reg.id, before), E_GATE_ORDER);
+    assert!(now >= df::borrow<GateKey, Gate>(&reg.id, before).opened_ms + GATE_MS, E_GATE_EARLY);
+}
+
+/// Cycles airlock k of a day's world. Anyone can, nobody can do it early, and the entropy is drawn from sui::random
+/// inside this transaction, so it cannot be known (or pre-solved against) before then. The world's frontier is
+/// wherever the last airlock was cycled. Must stay a non-public `entry` fun (sui::random safety rule).
+entry fun open_gate(reg: &mut Registry, clock: &Clock, r: &Random, day: u64, k: u64, ctx: &mut TxContext) {
+    let now = clock.timestamp_ms();
+    check_gate_schedule(reg, now, day, k);
+    let mut g = random::new_generator(r, ctx);
+    let entropy = (random::generate_u32(&mut g) as u64) % 2147483648;
+    add_gate(reg, day, k, entropy, now, ctx.sender());
+}
+
+fun begin_daily(reg: &Registry, day: u64, ctx: &mut TxContext) {
+    let seed = world_seed(reg, day);
+    transfer::transfer(Run { id: object::new(ctx), seed, day, st: new_state(seed), jumps: vector[], shots: vector[] }, ctx.sender());
+}
 
 fun next(rng: u64): u64 { (rng * 1103515245 + 12345) % 2147483648 }
 
@@ -420,8 +506,10 @@ public fun state_score(run: &SimState): u64 {
 }
 
 /// Advances the run by one segment (up to SEG_TICKS ticks), consuming the segment-relative logs.
+/// `salt` is the entropy of the airlock this segment starts at (0 = none): the first item generated in the segment
+/// is next(rng ^ salt), so everything after the airlock depends on it. Zero is the old physics.
 /// Aborts E_BAD_LOG on a malformed log. Must match Sim in lib/engine.ts.
-fun advance(run: &mut SimState, jumps: &vector<u16>, shots: &vector<u16>) {
+fun advance(run: &mut SimState, jumps: &vector<u16>, shots: &vector<u16>, mut salt: u64) {
     check_log(jumps);
     check_log(shots);
     let nj = jumps.length();
@@ -490,7 +578,8 @@ fun advance(run: &mut SimState, jumps: &vector<u16>, shots: &vector<u16>) {
         if (!dead) {
             if (tick == start + 2) {
                 passed = passed + 1;
-                rng = next(rng);
+                rng = next(rng ^ salt);
+                salt = 0;
                 start = start + 16 + draw(rng);
                 kind = kind_for(roll(rng), start);
                 ehp = hp_for(kind, start);
@@ -520,7 +609,7 @@ fun advance(run: &mut SimState, jumps: &vector<u16>, shots: &vector<u16>) {
 /// Single-segment replay (score of the state after the first segment). Used by tests.
 public fun replay(seed: u64, jumps: &vector<u16>, shots: &vector<u16>): u64 {
     let mut st = new_state(seed);
-    advance(&mut st, jumps, shots);
+    advance(&mut st, jumps, shots, 0);
     state_score(&st)
 }
 
@@ -531,15 +620,24 @@ entry fun start_run(r: &Random, ctx: &mut TxContext) {
     transfer::transfer(Run { id: object::new(ctx), seed, day: 0, st: new_state(seed), jumps: vector[], shots: vector[] }, ctx.sender());
 }
 
-/// Daily challenge: everyone who calls this on the same UTC day gets the same seed.
-entry fun start_daily_run(clock: &Clock, ctx: &mut TxContext) {
-    let day = clock.timestamp_ms() / 86400000;
-    transfer::transfer(Run { id: object::new(ctx), seed: daily_seed(day), day, st: new_state(daily_seed(day)), jumps: vector[], shots: vector[] }, ctx.sender());
+/// Daily challenge: everyone who calls this on the same UTC day plays the same world. The day's first call cycles
+/// airlock 0 (sui::random), so the world seed does not exist before it. Must stay a non-public `entry` fun.
+entry fun start_daily_run(reg: &mut Registry, clock: &Clock, r: &Random, ctx: &mut TxContext) {
+    let now = clock.timestamp_ms();
+    let day = now / DAY_MS;
+    if (!df::exists_(&reg.id, GateKey { day, k: 0 })) {
+        let mut g = random::new_generator(r, ctx);
+        let entropy = (random::generate_u32(&mut g) as u64) % 2147483648;
+        add_gate(reg, day, 0, entropy, now, ctx.sender());
+    };
+    begin_daily(reg, day, ctx);
 }
 
 /// Verifies one segment of the run. If the run is not over yet the Run is returned to the player for the
 /// next segment. When the run ends (death or 3-hour cap) the claimed score must match, it is recorded and a
 /// receipt is minted. A forged log or score aborts with E_SCORE_MISMATCH and the Run is not consumed.
+/// Daily runs (day > 0) cross an airlock at every segment boundary: segment k >= 1 aborts E_GATE_CLOSED until airlock k
+/// has been cycled, and is simulated with that airlock's entropy.
 entry fun submit_run(
     board: &mut Leaderboard,
     reg: &mut Registry,
@@ -549,9 +647,28 @@ entry fun submit_run(
     claimed_score: u64,
     ctx: &mut TxContext,
 ) {
+    let gated = run.day > 0;
+    submit_inner(board, reg, run, jumps, shots, claimed_score, gated, ctx)
+}
+
+/// `gated = false` is the pre-airlock rulebook: no airlock is consulted and everyone shares one daily board. It exists
+/// so the tests can show, side by side, what the old rules let a pre-solved log do.
+fun submit_inner(
+    board: &mut Leaderboard,
+    reg: &mut Registry,
+    run: Run,
+    jumps: vector<u16>,
+    shots: vector<u16>,
+    claimed_score: u64,
+    gated: bool,
+    ctx: &mut TxContext,
+) {
     let Run { id, seed, day, mut st, jumps: mut all_jumps, shots: mut all_shots } = run;
     let base = st.tick;
-    advance(&mut st, &jumps, &shots);
+    let seg = base / SEG_TICKS;
+    // Segment k >= 1 of a daily world is keyed by airlock k, which must already have been cycled.
+    let salt = if (gated && seg >= 1) gate_entropy(reg, day, seg) else 0;
+    advance(&mut st, &jumps, &shots, salt);
     // remember the inputs as absolute ticks (stop once the cap is hit; such a run just won't be stored as a ghost)
     let mut gi = 0;
     while (gi < jumps.length() && all_jumps.length() + all_shots.length() < MAX_GHOST_LOG) {
@@ -572,6 +689,12 @@ entry fun submit_run(
     let score = state_score(&st);
     assert!(score == claimed_score, E_SCORE_MISMATCH);
 
+    // LIVE = committed at the frontier of the world: the airlock after the run's last segment had not been cycled when
+    // this log was fixed, so nothing beyond it existed to plan against. Free runs have no airlocks. The pre-airlock
+    // rulebook ranks everyone together.
+    let live = gated && !df::exists_(&reg.id, GateKey { day, k: seg + 1 });
+    let counts = live || !gated;
+
     board.entries.push_back(Entry { player: ctx.sender(), score });
     let mut k = board.entries.length() - 1;
     while (k > 0 && board.entries[k].score > board.entries[k - 1].score) {
@@ -580,10 +703,18 @@ entry fun submit_run(
     };
     if (board.entries.length() > MAX_ENTRIES) { board.entries.pop_back(); };
 
-    store_ghost(reg, 0, ctx.sender(), seed, score, &all_jumps, &all_shots);
+    let mut gates = vector<u32>[];
+    if (gated) {
+        let mut j = 1;
+        while (j <= seg) {
+            gates.push_back(gate_entropy(reg, day, j) as u32);
+            j = j + 1;
+        };
+    };
+    store_ghost(reg, 0, ctx.sender(), seed, score, &all_jumps, &all_shots, &gates);
     if (day > 0) {
-        store_ghost(reg, day, ctx.sender(), seed, score, &all_jumps, &all_shots);
-        record_day(reg, day, ctx.sender(), score);
+        store_ghost(reg, day, ctx.sender(), seed, score, &all_jumps, &all_shots, &gates);
+        record_day(reg, day, ctx.sender(), score, counts);
         award_daily(reg, ctx.sender(), day, st.tick >= SEG_TICKS);
     };
 
@@ -604,18 +735,22 @@ entry fun submit_run(
     if (st.meat >= 50) grant_achievement(reg, ctx.sender(), 5, score, ctx);
     if (st.meat >= 120) grant_achievement(reg, ctx.sender(), 6, score, ctx);
 
-    transfer::transfer(Receipt { id: object::new(ctx), seed, score, day }, ctx.sender());
+    transfer::transfer(Receipt { id: object::new(ctx), seed, score, day, live }, ctx.sender());
 }
 
+public fun receipt_live(r: &Receipt): bool { r.live }
+
+public fun receipt_score(r: &Receipt): u64 { r.score }
+
 /// Keeps the player's best ghost for this day key (replaces it only if the new score is higher).
-fun store_ghost(reg: &mut Registry, day: u64, player: address, seed: u64, score: u64, jumps: &vector<u32>, shots: &vector<u32>) {
+fun store_ghost(reg: &mut Registry, day: u64, player: address, seed: u64, score: u64, jumps: &vector<u32>, shots: &vector<u32>, gates: &vector<u32>) {
     if (jumps.length() + shots.length() >= MAX_GHOST_LOG) return;
     let key = GhostKey { day, player };
     if (df::exists_(&reg.id, key)) {
         if (df::borrow<GhostKey, GhostRec>(&reg.id, key).score >= score) return;
         let _old: GhostRec = df::remove(&mut reg.id, key);
     };
-    df::add(&mut reg.id, key, GhostRec { seed, score, jumps: *jumps, shots: *shots });
+    df::add(&mut reg.id, key, GhostRec { seed, score, jumps: *jumps, shots: *shots, gates: *gates });
 }
 
 /// Runs every segment in order and returns the final score (aborts if the run is not over at the end).
@@ -625,7 +760,22 @@ public fun run_segments(seed: u64, js: &vector<vector<u16>>, ss: &vector<vector<
     let mut i = 0;
     while (i < js.length()) {
         assert!(!state_over(&st), E_BAD_LOG);
-        advance(&mut st, &js[i], &ss[i]);
+        advance(&mut st, &js[i], &ss[i], 0);
+        i = i + 1;
+    };
+    assert!(state_over(&st), E_BAD_LOG);
+    state_score(&st)
+}
+
+/// Like run_segments for a daily world: `seed` is the world seed, gates[k - 1] is the entropy of airlock k.
+#[test_only]
+public fun run_segments_gated(seed: u64, gates: &vector<u64>, js: &vector<vector<u16>>, ss: &vector<vector<u16>>): u64 {
+    let mut st = new_state(seed);
+    let mut i = 0;
+    while (i < js.length()) {
+        assert!(!state_over(&st), E_BAD_LOG);
+        let salt = if (i >= 1) gates[i - 1] else 0;
+        advance(&mut st, &js[i], &ss[i], salt);
         i = i + 1;
     };
     assert!(state_over(&st), E_BAD_LOG);
@@ -635,11 +785,24 @@ public fun run_segments(seed: u64, js: &vector<vector<u16>>, ss: &vector<vector<
 #[test_only]
 public fun init_for_testing(ctx: &mut TxContext) { init(PROOF_OF_RUN {}, ctx) }
 
+/// A daily run under the PRE-AIRLOCK rules: the public daily seed, no airlocks. Pair it with submit_legacy_for_testing.
 #[test_only]
-public fun daily_run_for_testing(day: u64, ctx: &mut TxContext) {
+public fun legacy_daily_run_for_testing(day: u64, ctx: &mut TxContext) {
     transfer::transfer(Run { id: object::new(ctx), seed: daily_seed(day), day, st: new_state(daily_seed(day)), jumps: vector[], shots: vector[] }, ctx.sender());
 }
 
+#[test_only]
+public fun submit_legacy_for_testing(
+    board: &mut Leaderboard,
+    reg: &mut Registry,
+    run: Run,
+    jumps: vector<u16>,
+    shots: vector<u16>,
+    claimed_score: u64,
+    ctx: &mut TxContext,
+) { submit_inner(board, reg, run, jumps, shots, claimed_score, false, ctx) }
+
+/// The real submit_run (airlock rules for daily runs).
 #[test_only]
 public fun submit_for_testing(
     board: &mut Leaderboard,
@@ -650,6 +813,72 @@ public fun submit_for_testing(
     claimed_score: u64,
     ctx: &mut TxContext,
 ) { submit_run(board, reg, run, jumps, shots, claimed_score, ctx) }
+
+/// start_daily_run with a fixed airlock-0 entropy instead of sui::random.
+#[test_only]
+public fun start_daily_for_testing(reg: &mut Registry, clock: &Clock, e0: u64, ctx: &mut TxContext) {
+    let now = clock.timestamp_ms();
+    let day = now / DAY_MS;
+    if (!df::exists_(&reg.id, GateKey { day, k: 0 })) add_gate(reg, day, 0, e0, now, ctx.sender());
+    begin_daily(reg, day, ctx);
+}
+
+/// open_gate with a fixed entropy instead of sui::random (same schedule rules).
+#[test_only]
+public fun open_gate_for_testing(reg: &mut Registry, clock: &Clock, day: u64, k: u64, entropy: u64, ctx: &mut TxContext) {
+    let now = clock.timestamp_ms();
+    check_gate_schedule(reg, now, day, k);
+    add_gate(reg, day, k, entropy, now, ctx.sender());
+}
+
+#[test_only, allow(lint(public_random))]
+public fun start_daily_run_for_testing(reg: &mut Registry, clock: &Clock, r: &Random, ctx: &mut TxContext) {
+    start_daily_run(reg, clock, r, ctx)
+}
+
+#[test_only, allow(lint(public_random))]
+public fun open_gate_with_random_for_testing(reg: &mut Registry, clock: &Clock, r: &Random, day: u64, k: u64, ctx: &mut TxContext) {
+    open_gate(reg, clock, r, day, k, ctx)
+}
+
+#[test_only]
+public fun free_run_for_testing(seed: u64, ctx: &mut TxContext) {
+    transfer::transfer(Run { id: object::new(ctx), seed, day: 0, st: new_state(seed), jumps: vector[], shots: vector[] }, ctx.sender());
+}
+
+#[test_only]
+public fun gate_entropy_for_testing(reg: &Registry, day: u64, k: u64): u64 { gate_entropy(reg, day, k) }
+
+#[test_only]
+public fun gate_is_open(reg: &Registry, day: u64, k: u64): bool { df::exists_(&reg.id, GateKey { day, k }) }
+
+/// Scores on the day's live board (live = true) or hindsight board (live = false), best first.
+#[test_only]
+public fun day_scores(reg: &Registry, day: u64, live: bool): vector<u64> {
+    let mut out = vector<u64>[];
+    if (!reg.days.contains(day)) return out;
+    let b = reg.days.borrow(day);
+    let src = if (live) &b.entries else &b.late;
+    let mut i = 0;
+    while (i < src.length()) {
+        out.push_back(src[i].score);
+        i = i + 1;
+    };
+    out
+}
+
+#[test_only]
+public fun has_ghost(reg: &Registry, day: u64, player: address): bool { df::exists_(&reg.id, GhostKey { day, player }) }
+
+#[test_only]
+public fun ghost_gates(reg: &Registry, day: u64, player: address): vector<u32> {
+    df::borrow<GhostKey, GhostRec>(&reg.id, GhostKey { day, player }).gates
+}
+
+#[test_only]
+public fun store_ghost_for_testing(reg: &mut Registry, day: u64, player: address, jumps: vector<u32>, shots: vector<u32>) {
+    store_ghost(reg, day, player, 1, 1, &jumps, &shots, &vector<u32>[]);
+}
 
 #[test_only]
 public fun finalize_for_testing(reg: &mut Registry, clock: &Clock, day: u64, ctx: &mut TxContext) {

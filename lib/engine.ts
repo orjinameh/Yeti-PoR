@@ -8,8 +8,14 @@
 //              collected if the yeti is at that height at any tick of the 3-tick window. +25 score each.
 //   1 sentry - big ground enemy, 2 hp (3 from level 6). Too big to jump: it hurts you at any height until you shoot it dead.
 //   2 drone  - air enemy, 1 hp. Hurts you if you are airborne. Stay low or shoot it.
+//
+// Airlocks (daily worlds only, see move/sources/proof_of_run.move): the world is not written in advance. Every
+// SEG_TICKS the sim parks at an airlock and cannot continue until it is given that airlock's entropy, which on-chain
+// is created by sui::random the moment someone cycles it. The entropy keys the item generator: the first item
+// generated after the airlock is nextR(rng ^ entropy). Zero entropy is the old behaviour, so free runs are unchanged.
 export const MAX_TICKS = 108000; // 3 hours at base speed
 export const SEG_TICKS = 1800; // one on-chain transaction verifies at most this many ticks (log ticks are segment-relative)
+export const SEGS = MAX_TICKS / SEG_TICKS; // 60 segments in a full run; airlock k keys segment k (k >= 1), airlock SEGS is the exit seal
 export const TICKS = SEG_TICKS; // kept for older imports
 export const TPS = 10;
 export const STAGE_TICKS = 450;
@@ -68,9 +74,17 @@ export class Sim {
   inv = 0;
   cd = 0;
   dead = false;
+  /** airlock entropy waiting to key the next generated item (0 = none) */
+  salt = 0n;
+  /** the last airlock this sim was given (0 = none yet) */
+  gate = 0;
   ev: StepEvents = { fired: false, hitEnemy: false, killed: false, damaged: false, collected: false };
 
-  constructor(seed: bigint) {
+  /** `gated` worlds (daily runs) park at every airlock until openGate() is called; free runs never do. */
+  readonly gated: boolean;
+
+  constructor(seed: bigint, gated = false) {
+    this.gated = gated;
     this.rng = nextR(seed % M);
     this.start = 20 + drawR(this.rng);
     this.kind = kindFor(rollR(this.rng), this.start);
@@ -96,13 +110,29 @@ export class Sim {
   hasTarget(): boolean {
     return this.kind > 0 && this.ehp > 0 && this.tick <= this.start + 2 && this.start <= this.tick + RANGE;
   }
-  /** upcoming obstacles (does not mutate state) */
+  /** is this sim parked at an airlock it has not been given the entropy for yet? (gated worlds only) */
+  needsGate(): boolean {
+    return this.gated && !this.over && this.tick > 0 && this.tick % SEG_TICKS === 0 && this.gate < this.tick / SEG_TICKS;
+  }
+  /** feeds airlock k (k = tick / SEG_TICKS). On-chain this value is Gate.entropy. */
+  openGate(k: number, entropy: number | bigint | undefined): void {
+    if (entropy === undefined) throw new Error(`airlock ${k} is sealed`);
+    if (!this.gated || k < 1 || this.tick % SEG_TICKS !== 0 || k !== this.tick / SEG_TICKS) throw new Error(`airlock ${k} is not the next one`);
+    this.salt = BigInt(entropy);
+    this.gate = k;
+  }
+  /** upcoming obstacles (does not mutate state). In a gated world the list ends at the next airlock: what lies beyond it is not written yet. */
   upcoming(n: number): Upcoming[] {
     const out: Upcoming[] = [{ start: this.start, kind: this.kind, ehp: this.ehp, lane: laneR(this.rng) }];
     let r = this.rng;
     let s = this.start;
+    let salt = this.salt;
+    const seg = Math.floor(this.tick / SEG_TICKS);
     while (out.length < n) {
-      r = nextR(r);
+      // the item generated when this one passes is keyed by an airlock this sim has not been given yet
+      if (this.gated && (this.needsGate() || Math.floor((s + 2) / SEG_TICKS) > seg)) break;
+      r = nextR(r ^ salt);
+      salt = 0n;
       s = s + 16 + drawR(r);
       const k = kindFor(rollR(r), s);
       out.push({ start: s, kind: k, ehp: hpFor(k, s), lane: laneR(r) });
@@ -111,6 +141,7 @@ export class Sim {
   }
   step(jump: boolean, shoot: boolean): void {
     if (this.over) return;
+    if (this.needsGate()) throw new Error(`airlock ${this.tick / SEG_TICKS} is sealed`);
     this.ev = { fired: false, hitEnemy: false, killed: false, damaged: false, collected: false };
     if (jump && this.air === 0) this.air = 1;
     if (this.cd > 0) this.cd -= 1;
@@ -148,7 +179,8 @@ export class Sim {
     }
     if (this.tick === this.start + 2) {
       this.passed += 1;
-      this.rng = nextR(this.rng);
+      this.rng = nextR(this.rng ^ this.salt);
+      this.salt = 0n;
       this.start = this.start + 16 + drawR(this.rng);
       this.kind = kindFor(rollR(this.rng), this.start);
       this.ehp = hpFor(this.kind, this.start);
@@ -168,28 +200,38 @@ function checkLog(log: number[]): void {
   }
 }
 
-export function replay(seed: bigint, jumps: number[], shots: number[]): number {
+/** Entropy of the airlocks a daily run passed: gates[k - 1] is airlock k. Omit it for free runs. */
+export type Gates = ReadonlyArray<number | bigint>;
+
+/** Plays the logs to the end (idle once they run out) and returns the finished sim. */
+export function run(seed: bigint, jumps: number[], shots: number[], gates?: Gates): Sim {
   checkLog(jumps);
   checkLog(shots);
-  const s = new Sim(seed);
+  const s = new Sim(seed, gates !== undefined);
   let ji = 0;
   let si = 0;
   while (!s.over) {
+    if (s.needsGate()) s.openGate(s.tick / SEG_TICKS, gates![s.tick / SEG_TICKS - 1]);
     const j = ji < jumps.length && jumps[ji] === s.tick;
     if (j) ji++;
     const f = si < shots.length && shots[si] === s.tick;
     if (f) si++;
     s.step(j, f);
   }
-  return s.score;
+  return s;
+}
+
+export function replay(seed: bigint, jumps: number[], shots: number[], gates?: Gates): number {
+  return run(seed, jumps, shots, gates).score;
 }
 
 export type Segment = { jumps: number[]; shots: number[] };
 
 /** Splits an absolute-tick run into on-chain segments of SEG_TICKS (log ticks become segment-relative).
- *  The number of segments is ceil(finalTick / SEG_TICKS), at least 1. */
-export function splitSegments(jumps: number[], shots: number[], finalTick: number): Segment[] {
-  const n = Math.max(1, Math.ceil(finalTick / SEG_TICKS));
+ *  A recaptured yeti (dead) dies inside segment floor(finalTick / SEG_TICKS), including the corner case of the very
+ *  first tick of a segment; a run that reached the cap ends exactly on a segment boundary. */
+export function splitSegments(jumps: number[], shots: number[], finalTick: number, dead = true): Segment[] {
+  const n = dead ? Math.floor(finalTick / SEG_TICKS) + 1 : Math.max(1, Math.ceil(finalTick / SEG_TICKS));
   const out: Segment[] = [];
   for (let k = 0; k < n; k++) {
     const lo = k * SEG_TICKS, hi = lo + SEG_TICKS;
@@ -210,11 +252,12 @@ export function meatJumpTick(s: Sim): number {
 }
 
 /** reference bot (used for test vectors): collects meat in every lane, shoots sentries and drones as soon as they are in range */
-export function botLog(seed: bigint, maxTick = SEG_TICKS * 2): { jumps: number[]; shots: number[] } {
-  const s = new Sim(seed);
+export function botLog(seed: bigint, maxTick = SEG_TICKS * 2, gates?: Gates): { jumps: number[]; shots: number[] } {
+  const s = new Sim(seed, gates !== undefined);
   const jumps: number[] = [];
   const shots: number[] = [];
   while (!s.over && s.tick < maxTick) {
+    if (s.needsGate()) s.openGate(s.tick / SEG_TICKS, gates![s.tick / SEG_TICKS - 1]);
     const j = s.tick === meatJumpTick(s);
     const f = s.hasTarget() && s.canShoot();
     if (j) jumps.push(s.tick);
