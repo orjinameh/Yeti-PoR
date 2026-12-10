@@ -14,8 +14,18 @@ if (existsSync("move/Published.toml")) {
   renameSync("move/Published.toml", "move/Published.toml.old");
   console.log("Moved the old move/Published.toml to move/Published.toml.old (the previous package stays on-chain).");
 }
-console.log("Publishing...");
-const out = run(["client", "publish", "--gas-budget", "200000000", "--json"], "move");
+// A publish costs real SUI. In December 2026 testnet charged about 1.03 SUI to publish plus about 0.1 SUI of storage, so the
+// old 0.2 SUI budget ran out of gas (InsufficientGas, with the whole budget charged). The budget is a ceiling and unused gas is
+// not charged, but the key must hold all of it.
+const BUDGET = process.env.GAS_BUDGET ?? "1500000000";
+console.log(`Publishing (gas budget ${Number(BUDGET) / 1e9} SUI; set GAS_BUDGET=<mist> to change it)...`);
+let out;
+try {
+  out = run(["client", "publish", "--gas-budget", BUDGET, "--json"], "move");
+} catch {
+  console.error("\nPublish failed. If the message above says InsufficientGas, the key needs more SUI: a publish costs about 1.1 SUI. Check `sui client balance`, request more from the faucet and run this again.");
+  process.exit(1);
+}
 const j = JSON.parse(out.slice(out.indexOf("{")));
 if (j.effects?.status?.status && j.effects.status.status !== "success") { console.error("Publish failed:", j.effects.status.error ?? j.effects.status); process.exit(1); }
 const changes = j.objectChanges ?? [];

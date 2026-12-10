@@ -85,7 +85,8 @@ A boundary costs one signature: a single transaction commits the segment just pl
 ### Status at this commit
 
 - Tested: the contract (30 Move tests), the TypeScript engine against Move (shared vectors, airlocks included) and the client crossing protocol (14 tests against a fake chain). The app type-checks and builds.
-- Not tested: the UI wiring in a browser, the full flow against a live chain, and gas per segment for this build (the replay is the same logic plus one dynamic-field read per segment). The package has not been published to testnet from this commit.
+- Tested on testnet: this contract is published at `0xd900ee8e0eb6db0235a91877f0d55464f3805dbdbc0dfa280af7662637ec1dc6` (recorded in `move/Published.toml`). One real daily run (day 20797) was driven from the CLI with the reference bot. The on-chain world seed matched `dailySeed ^ airlock 0`. After segment 0 and after segment 1 (keyed by airlock 1's entropy) the on-chain `Run` state equalled the local engine's, field for field. `open_gate` aborted with 11 when early and 14 out of order, and segment 1 aborted with 10 while airlock 1 was closed. Final submits with the engine's score were accepted, one of them after crossing two airlocks, and the same submit with one point more aborted with 2 (all as dry runs, so no board was written). Measured gas: about 0.015 SUI per segment, about 0.004 SUI per airlock, about 1.13 SUI to publish.
+- Not tested: the UI wiring in a browser, a complete run through all 59 airlocks, and a real final submit. The LIVE or HINDSIGHT flag on a real receipt and the boards have only been exercised in the Move tests.
 
 ## Prior art: what is not new
 
@@ -108,6 +109,7 @@ npm run dev
 ```
 
 - **Publishing is always fresh.** The airlock contract changes the layout of `Receipt`, `DayBoard` and `GhostRec`, so it cannot upgrade a package published before it. `npm run publish:testnet` runs the Move tests, moves the old `move/Published.toml` aside, publishes, writes the package, Leaderboard and Registry ids and `NEXT_PUBLIC_GATES=1` to `.env.local`, and sets up the wallet displays. Set the same variables wherever the app is hosted.
+- **Publishing costs real SUI.** In December 2026 testnet charged about 1.03 SUI to publish a package plus about 0.1 SUI of storage. `npm run publish:testnet` sets a 1.5 SUI gas budget (override with `GAS_BUDGET=<mist>`). The budget is a ceiling, but the key must hold all of it, so fund it with at least 1.5 SUI (two faucet requests). With less, the publish fails with `InsufficientGas` and the whole budget is charged.
 - **`NEXT_PUBLIC_GATES`.** With it unset the app talks to a package published before airlocks, and daily runs use the old rules. With `1` it uses `start_daily_run(registry, clock, random)`, stops the run at each airlock and ranks results LIVE or HINDSIGHT.
 - **Gas.** If a segment ever fails on gas, lower `SEG_TICKS` in `lib/engine.ts` and in the Move module, set `GATE_MS` to `SEG_TICKS / 18` seconds in `lib/airlock.ts` and in the Move module, then run `npm run vectors` and `npm run vectors:airlock` and update the Move tests.
 - **`sui::random` rules.** `start_run`, `start_daily_run` and `open_gate` are non-public `entry` functions taking `&Random` (0x8). Keep them that way, and keep the Random call last in a transaction.
